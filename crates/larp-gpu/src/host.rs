@@ -10266,6 +10266,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         thread_local! {
+            static REFRESH_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
             static SUBMIT_LISTS: std::cell::RefCell<Vec<Option<ID3D12CommandList>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_PRELUDE: std::cell::RefCell<Vec<PreludeWork<CardFill>>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -10275,12 +10276,12 @@ impl Host {
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
         if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
+            lists.reserve(2 * runs.len());
         }
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = REFRESH_BATCH.take();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -10389,6 +10390,8 @@ impl Host {
             SUBMIT_RANGES.set(ranges);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        let city_watch = std::time::Instant::now();
+        CITY_US[0].fetch_add((city_watch - started).as_micros() as u64, Ordering::Relaxed);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
@@ -10507,6 +10510,11 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        let city_flush = std::time::Instant::now();
+        CITY_US[1].fetch_add((city_flush - city_watch).as_micros() as u64, Ordering::Relaxed);
+        batch.index.reuse();
+        batch.refreshes.reuse();
+        REFRESH_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -10536,6 +10544,8 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
+        let city_snap = std::time::Instant::now();
+        CITY_US[2].fetch_add((city_snap - city_flush).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
@@ -10674,6 +10684,7 @@ impl Host {
             None
         };
         if late {
+            CITY_US[3].fetch_add(city_snap.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -13179,6 +13190,7 @@ impl HostList {
 /// journal and the guards are behind their own locks, as they are for the
 /// title's threads.
 const WIDE_FROM: usize = 4;
+static CITY_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line: flushes spread
 /// over threads, their wall time (us), their jobs (a copy each), the jobs'
@@ -13340,6 +13352,9 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
@@ -13349,7 +13364,7 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -13396,7 +13411,11 @@ impl Batch {
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                let items: Vec<_> = self.refreshes.drain(..).collect();
+                let items = if self.refreshes.len() >= 512 {
+                    std::mem::take(&mut self.refreshes)
+                } else {
+                    self.refreshes.drain(..).collect()
+                };
                 crate::shadow::wide_for_each(items, Self::update);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -14256,6 +14275,8 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        let phases = CITY_US.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / times.len().max(1) as f64 / 1000.0);
+        tracing::info!("submission ms/frame (includes waits): watch {:.3} refresh {:.3} snapshot {:.3} late-send {:.3}", phases[0], phases[1], phases[2], phases[3]);
         if let Some((fps, count)) = self.recent_fps.update(&times) {
             tracing::info!("FPS below 45 median={fps:.2} samples={count} window_us={}", self.recent_fps.elapsed);
         }

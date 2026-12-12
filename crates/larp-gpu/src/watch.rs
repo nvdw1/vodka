@@ -614,11 +614,23 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
+        // Both inputs are sorted. Fold newly covered singletons into a
+        // running end instead of sorting all ranges after every kernel call.
+        let original = covered.len();
+        let mut cursor = 0;
+        let mut end = 0;
         for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
+            while cursor < original && covered[cursor].0 <= first.max(end) {
+                end = end.max(covered[cursor].1);
+                cursor += 1;
             }
+            if last > end && ask_kernel(first, last) {
+                covered.push((first, last));
+                end = last;
+            }
+        }
+        if covered.len() > original {
+            merge_page_intervals(&mut covered);
         }
     }
     covered

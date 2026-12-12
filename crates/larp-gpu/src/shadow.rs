@@ -1345,7 +1345,7 @@ impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
 impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
     fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
         let total = self.items.len();
-        let chunk = (total / 16).clamp(1, 4);
+        let chunk = (total / 32).clamp(1, 16);
         let mut ran = 0;
         while !stop_when.is_some_and(|left| left.load(Ordering::Acquire) == 0) {
             let start = self.next.fetch_add(chunk, Ordering::Relaxed);
@@ -6707,10 +6707,13 @@ mod wide_chunk_tests {
 
     #[test]
     fn wide_panic_runs_same_chunk_siblings_and_wakes_submitter() {
-        // 64 jobs => chunk_size() == 4, so each 4-job slice is one claimed chunk.
-        // Panics at 0, 5, 18, 63 cover first, middle, and last positions in a chunk.
-        const N: usize = 64;
-        let panic_indices = [0usize, 5, 18, 63];
+        check_panic_chunks::<64>(2);
+        check_panic_chunks::<128>(4);
+        check_panic_chunks::<512>(16);
+    }
+
+    fn check_panic_chunks<const N: usize>(chunk: usize) {
+        let panic_indices = [0usize, chunk + 1, 4 * chunk + chunk / 2, N - 1];
         let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
         let threads: Arc<Vec<Mutex<Option<std::thread::ThreadId>>>> =
             Arc::new((0..N).map(|_| Mutex::new(None)).collect());
@@ -6779,13 +6782,13 @@ mod wide_chunk_tests {
             assert_eq!(count.load(Ordering::Relaxed), 1, "concurrent job {i} ran unexpected count");
         }
 
-        // Verify all 4 jobs in each panicking chunk shared the same thread and still ran.
-        for chunk_start in [0usize, 4, 16, 60] {
+        // Verify all jobs in each panicking chunk shared the same thread and still ran.
+        for chunk_start in [0usize, chunk, 4 * chunk, N - chunk] {
             let first = threads[chunk_start]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .expect("chunk start ran");
-            for offset in 1..4 {
+            for offset in 1..chunk {
                 let sibling = threads[chunk_start + offset]
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
