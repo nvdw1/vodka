@@ -14187,11 +14187,51 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    recent_fps: RecentFps,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
 }
 
+// Keep whole presentation intervals within the most recent minute.
+// Filter before taking the median, including when the count is even.
+#[derive(Default)]
+struct RecentFps {
+    frames: std::collections::VecDeque<u32>,
+    elapsed: u64,
+}
+
+impl RecentFps {
+    fn update(&mut self, batch: &[u32]) -> Option<(f64, usize)> {
+        for &dt in batch {
+            if dt == 0 {
+                continue;
+            }
+            self.frames.push_back(dt);
+            self.elapsed += u64::from(dt);
+            while self.elapsed > 60_000_000 && self.frames.len() > 1 {
+                self.elapsed -= u64::from(self.frames.pop_front().unwrap());
+            }
+        }
+        let mut slow: Vec<_> = self.frames.iter().copied().filter(|&dt| dt > 1_000_000 / 45).collect();
+        let n = slow.len();
+        if n == 0 {
+            return None;
+        }
+        slow.sort_unstable();
+        let rate = |i: usize| 1_000_000.0 / f64::from(slow[i]);
+        Some(((rate((n - 1) / 2) + rate(n / 2)) / 2.0, n))
+    }
+}
+
+#[test]
+fn filtered_median() {
+    let mut meter = RecentFps::default();
+    assert_eq!(meter.update(&[0, 16_667, 22_222]), None);
+    assert_eq!(meter.update(&[25_000, 50_000]), Some((30.0, 2)));
+    assert_eq!(meter.update(&[22_223]), Some((40.0, 3)));
+    assert_eq!(meter.update(&[20_000; 3000]), None);
+}
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -14204,6 +14244,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            recent_fps: RecentFps::default(),
             caption: None,
             plots: Plots::new(),
         }
@@ -14217,6 +14258,9 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        if let Some((fps, count)) = self.recent_fps.update(&times) {
+            tracing::info!("FPS below 45 median={fps:.2} samples={count} window_us={}", self.recent_fps.elapsed);
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
