@@ -5149,8 +5149,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5206,15 +5206,13 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        let mut owners = FastMap::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
-                    }
+                    owners.entry(key).or_insert_with(|| shadow.clone());
                 }
             }
         }
@@ -5291,17 +5289,17 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan = PLANNED.with(|p| p.take());
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
+    let mut reads = FastSet::default();
+    let mut writes = FastSet::default();
+    fn take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
         }
         reads.extend(from.iter().copied());
-        writes.push(to);
+        writes.insert(to);
         true
     }
     for (n, t) in items.iter().enumerate() {
@@ -5446,7 +5444,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
@@ -13204,7 +13202,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -13228,10 +13226,10 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
+        let at = match self.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(self.refreshes.len());
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,

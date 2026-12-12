@@ -24,9 +24,16 @@ impl Deref for Source {
 
 // Readers overwrite every byte on success. Inflaters expose only their
 // written prefix. Never pass a failed or partial read to a decoder.
-pub(super) struct Buffer(Vec<u8>, &'static std::thread::LocalKey<Cell<Vec<u8>>>);
+pub(super) struct Buffer(
+    Vec<u8>,
+    &'static std::thread::LocalKey<Cell<Vec<u8>>>,
+    usize,
+);
 
 impl Buffer {
+    pub(super) fn truncate(&mut self, n: usize) {
+        self.2 = self.2.min(n);
+    }
     pub(super) fn take(size: usize, packed: bool) -> Self {
         let slot = if packed { &PACKED } else { &INPUT };
         let mut bytes = if size <= LIMIT {
@@ -37,21 +44,24 @@ impl Buffer {
         if bytes.capacity() < size {
             bytes.reserve_exact(size - bytes.len());
         }
-        bytes.resize(size, 0);
-        Self(bytes, slot)
+        // Keep the initialized tail for alternating large and small reads.
+        if bytes.len() < size {
+            bytes.resize(size, 0);
+        }
+        Self(bytes, slot, size)
     }
 }
 
 impl Deref for Buffer {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Vec<u8> {
-        &self.0
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0[..self.2]
     }
 }
 
 impl DerefMut for Buffer {
-    fn deref_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.0
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0[..self.2]
     }
 }
 
