@@ -14205,6 +14205,7 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     recent_fps: RecentFps,
+    waits: [u64; 10],
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -14262,6 +14263,7 @@ impl Meter {
             presented: None,
             intervals: Vec::new(),
             recent_fps: RecentFps::default(),
+            waits: [0; 10],
             caption: None,
             plots: Plots::new(),
         }
@@ -14277,6 +14279,10 @@ impl Meter {
         let mut times = std::mem::take(&mut self.intervals);
         let phases = CITY_US.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / times.len().max(1) as f64 / 1000.0);
         tracing::info!("submission ms/frame (includes waits): watch {:.3} refresh {:.3} snapshot {:.3} late-send {:.3}", phases[0], phases[1], phases[2], phases[3]);
+        let ms = std::mem::take(&mut self.waits).map(|us| us as f64 / times.len().max(1) as f64 / 1000.0);
+        tracing::info!("waits ms/frame: present {:.3} pre-prep {:.3} gpu {:.3} translate {:.3} reflex {:.3} pacing {:.3} upload {:.3} pso {:.3}",
+            ms[HITCH_PRESENT], ms[HITCH_PRE_PREP], ms[HITCH_GPU_WAIT], ms[HITCH_THIN_WAIT], ms[HITCH_REFLEX],
+            ms[HITCH_FRAME_WAIT], ms[HITCH_HEAPFEED], ms[HITCH_PSO_WAIT]);
         if let Some((fps, count)) = self.recent_fps.update(&times) {
             tracing::info!("FPS below 45 median={fps:.2} samples={count} window_us={}", self.recent_fps.elapsed);
         }
@@ -14309,6 +14315,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        for (total, sample) in self.waits.iter_mut().zip(h_us) {
+            *total += sample;
+        }
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         if let Some(before) = self.presented.replace(now) {

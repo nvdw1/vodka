@@ -1678,7 +1678,9 @@ struct Pending {
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        if self.writer.fetch_sub(1, Ordering::AcqRel) == 1 && WAITING.load(Ordering::Acquire) != 0 {
+            crate::fence::wake_address(self.writer.as_ptr().cast());
+        }
     }
 }
 
@@ -1699,9 +1701,7 @@ fn outside_lock() -> bool {
 
 /// The queue's generation: moved on by each submission that takes the queue.
 static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Writers still taking bytes, by the parity of their generation.
-static WRITING: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
@@ -1710,26 +1710,35 @@ fn next_generation() -> usize {
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
-    let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
     let mut since = None;
-    while busy() {
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else if spins < 320 {
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::yield_now();
-        } else {
-            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
-            // a higher-priority submitting thread cannot starve a lower-priority
-            // title thread that is finishing its copy (@recompdev / issue #266).
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    // The cut has sealed this generation. Each counter can only decrease.
+    for shard in &SHARD_WRITING {
+        let writer = &shard.0[generation];
+        if writer.load(Ordering::Acquire) == 0 {
+            continue;
         }
+        for _ in 0..64 {
+            if writer.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if writer.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        since.get_or_insert_with(std::time::Instant::now);
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let value = writer.load(Ordering::Acquire);
+            if value == 0 {
+                break;
+            }
+            // SAFETY: both aligned usize values remain live until the wait returns.
+            unsafe {
+                crate::fence::wait_on_address(writer.as_ptr().cast(), (&raw const value).cast(), size_of::<usize>(), 1);
+            }
+        }
+        WAITING.fetch_sub(1, Ordering::Release);
     }
     if let Some(since) = since {
         let elapsed = since.elapsed();
